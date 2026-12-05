@@ -1489,7 +1489,7 @@ folder=system\logs
             add.Click += delegate
             {
                 WatchRule seed = WatchRule.Parse(rule.Text) ?? WatchRule.FromWindow(_w);
-                WatchRule res = RuleEditForm.Edit(this, seed, "Новое правило наблюдения", _owner.AppIcon);
+                WatchRule res = RuleEditForm.Edit(this, _owner, seed, "Новое правило наблюдения", _owner.AppIcon);
                 if (res == null) return;
                 _owner.AddRule(res.ToRaw());
                 Close();
