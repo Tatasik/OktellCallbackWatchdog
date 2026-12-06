@@ -54,9 +54,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: System.Reflection.AssemblyCompany("Tatasik — github.com/Tatasik")]
 [assembly: System.Reflection.AssemblyCopyright("© 2026 Tatasik. Лицензия MIT.")]
 [assembly: System.Reflection.AssemblyTrademark("")]
-[assembly: System.Reflection.AssemblyVersion("1.2.3.9")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.3.9")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.3.9")]
+[assembly: System.Reflection.AssemblyVersion("1.2.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.4.0")]
 [assembly: System.Runtime.InteropServices.ComVisible(false)]
 
 namespace OktellWatch
@@ -240,6 +240,19 @@ namespace OktellWatch
             if (String.IsNullOrEmpty(s)) return "";
             s = s.Trim();
             return s.Length <= n ? s : s.Substring(0, n);
+        }
+
+        // Ключ правила в config.ini — строго «rule» + номер (rule1, rule23, ...).
+        // Раньше правилом считался любой ключ с префиксом rule: опечатка вида
+        // rulezz= попадала в неразобранные строки и при следующем сохранении
+        // правил (диспетчер) превращалась в настоящее правило ruleN.
+        public static bool IsRuleKey(string key)
+        {
+            if (String.IsNullOrEmpty(key) || key.Length < 5) return false;
+            if (!key.StartsWith("rule", StringComparison.OrdinalIgnoreCase)) return false;
+            for (int i = 4; i < key.Length; i++)
+                if (key[i] < '0' || key[i] > '9') return false;
+            return true;
         }
     }
 
@@ -764,7 +777,7 @@ namespace OktellWatch
             for (int i = 0; i < items.Count; i++)
             {
                 string k = items[i].Key.ToLowerInvariant();
-                if (!k.StartsWith("rule")) continue;
+                if (!Str.IsRuleKey(k)) continue;
                 WatchRule r = WatchRule.Parse(items[i].Value);
                 if (r != null)
                 {
@@ -1253,7 +1266,64 @@ folder=system\logs
             }
         }
 
+        // Живая проверка одного правила (редактор правила): посчитать окна на
+        // экране, подходящие под правило. collect — куда сложить примеры
+        // (может быть null); считает не более maxCount окон.
+        // Собственные окна программы не учитываются (ReadWindow без includeSelf).
+        public static int CountMatches(WatchRule r, int collectLimit,
+            List<WindowInfo> collect, int maxCount)
+        {
+            int total = 0;
+            if (r == null || !r.Enabled || maxCount <= 0) return 0;
+            try
+            {
+                List<WindowInfo> tops = new List<WindowInfo>();
+                WinApi.EnumWindows(delegate(IntPtr h, IntPtr lp)
+                {
+                    WindowInfo wi = ReadWindow(h, false);
+                    if (wi != null) tops.Add(wi);
+                    return true;
+                }, IntPtr.Zero);
 
+                string sc = Str.Lo(r.Scope);
+                bool needTop = (sc == "top" || sc == "any");
+                bool needChild = (sc == "child" || sc == "any");
+                bool rootScan = !Str.IsEmpty(r.NotTitle) || !Str.IsEmpty(r.NotClass);
+                Dictionary<long, List<WindowInfo>> childCache = new Dictionary<long, List<WindowInfo>>();
+                Dictionary<long, RootScan> rootCache = new Dictionary<long, RootScan>();
+
+                for (int i = 0; i < tops.Count; i++)
+                {
+                    WindowInfo top = tops[i];
+                    if (needTop && r.Matches(top))
+                    {
+                        if (!(rootScan && ScanRootTop(top, childCache, rootCache).Rejects(r)))
+                        {
+                            total++;
+                            if (collect != null && collect.Count < collectLimit) collect.Add(top);
+                            if (total >= maxCount) return total;
+                        }
+                    }
+                    if (needChild)
+                    {
+                        if (!Str.IsEmpty(r.Proc) && !Str.ContainsIC(top.ProcessName, r.Proc)) continue;
+                        List<WindowInfo> children = ChildrenOf(top, childCache);
+                        RootScan rs = rootScan ? ScanRootTop(top, childCache, rootCache) : null;
+                        for (int cj = 0; cj < children.Count; cj++)
+                        {
+                            WindowInfo ci = children[cj];
+                            if (!r.Matches(ci)) continue;
+                            if (rs != null && rs.Rejects(r)) continue;
+                            total++;
+                            if (collect != null && collect.Count < collectLimit) collect.Add(ci);
+                            if (total >= maxCount) return total;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return total;
+        }
     }
 
     // ----------------------------------------------------------- CaptureOverlay
@@ -1419,7 +1489,7 @@ folder=system\logs
             add.Click += delegate
             {
                 WatchRule seed = WatchRule.Parse(rule.Text) ?? WatchRule.FromWindow(_w);
-                WatchRule res = RuleEditForm.Edit(this, seed, "Новое правило наблюдения", _owner.AppIcon);
+                WatchRule res = RuleEditForm.Edit(this, _owner, seed, "Новое правило наблюдения", _owner.AppIcon);
                 if (res == null) return;
                 _owner.AddRule(res.ToRaw());
                 Close();
@@ -1952,11 +2022,26 @@ config.ini можно править в Блокноте прямо во вре�
     }
 
     // ------------------------------------------------------------- RuleEditForm
-    // Понятный редактор правила: поля вместо синтаксиса config.ini.
-    // Признаки и исключения — отдельные поля: признак и исключение можно
-    // сочетать (например, «заголовок ~зарезерв» + «в окне НЕТ дозвон»).
+    // Редактор правила в двух режимах. «Простой» (по умолчанию) — выбор окна
+    // мышкой, слова в окне и одно исключение; «Экспертный» — прежние шесть полей
+    // со всеми признаками и исключениями. Под формой — живая проверка: сколько
+    // окон на экране прямо сейчас подходят под правило. Формат config.ini
+    // и парсер правил не менялись.
     internal class RuleEditForm : Form
     {
+        private readonly WatchContext _owner;
+        private readonly bool _wasEnabled;
+
+        // простой режим
+        private readonly Panel _pnlSimple;
+        private readonly TextBox _tbSProc;
+        private readonly TextBox _tbSTitle;
+        private readonly TextBox _tbSNot;
+        private readonly CheckBox _chkInside;
+        private readonly Button _btnPick;
+
+        // экспертный режим (прежние шесть полей)
+        private readonly Panel _pnlExpert;
         private readonly TextBox _tbProc;
         private readonly TextBox _tbTitle;
         private readonly TextBox _tbClass;
@@ -1964,13 +2049,24 @@ config.ini можно править в Блокноте прямо во вре�
         private readonly TextBox _tbNotTitle;
         private readonly TextBox _tbNotClass;
         private readonly ComboBox _cbScope;
-        private readonly Label _lblPreview;
-        private readonly bool _wasEnabled;
+
+        // общий низ: описание по-человечески, строка config.ini, живая проверка
+        private readonly LinkLabel _lnkMode;
+        private readonly Label _lblSentence;
+        private readonly Label _lblRaw;
+        private readonly Label _lblMatch;
+        private readonly Button _btnShowMatches;
+        private readonly Timer _tMatch;
+        private readonly int _simpleH;
+        private readonly int _expertH;
+        private bool _simple;
+        private bool _loading;
 
         public string SavedRaw;
 
-        public RuleEditForm(WatchRule seed, string caption)
+        public RuleEditForm(WatchContext owner, WatchRule seed, string caption)
         {
+            _owner = owner;
             _wasEnabled = seed == null || seed.Enabled;
 
             Text = caption;
@@ -1981,36 +2077,74 @@ config.ini можно править в Блокноте прямо во вре�
             StartPosition = FormStartPosition.CenterParent;
             Font = new Font("Segoe UI", 9f);
 
-            // Подпись расположена НАД полем ввода и не налезает на него ни при
-            // каком DPI (исправлено в 1.1.1). Примеры показываются внутри
-            // пустых полей — см. OnShown.
-            int y = 14;
+            // Простой режим не умеет class:/proc!:/class!: и scope:child —
+            // такое правило открываем сразу в экспертном режиме.
+            bool simpleOk = seed == null ||
+                (Str.IsEmpty(seed.Class) && Str.IsEmpty(seed.NotProc) &&
+                 Str.IsEmpty(seed.NotClass) && Str.Lo(seed.Scope) != "child");
+            _simple = simpleOk;
+            _loading = true;
 
-            // Признаки — то, что ДОЛЖНО найтись в окне (хотя бы одно поле)
-            AddSection("Признаки окна (хотя бы один):", ref y);
-            _tbProc = AddField("Процесс содержит:",
+            _pnlSimple = new Panel();
+            _pnlExpert = new Panel();
+
+            // --- панель простого режима ---
+            int y = 12;
+            _btnPick = new Button();
+            _btnPick.Text = "Выбрать окно мышкой…";
+            _btnPick.Location = new Point(14, y);
+            _btnPick.Size = new Size(442, 30);
+            _btnPick.Click += delegate { PickWindow(); };
+            _pnlSimple.Controls.Add(_btnPick);
+            y += 36;
+
+            Label lh = new Label();
+            lh.Text = "Наведите курсор на нужное окно и нажмите Ctrl+Пробел (Esc — отмена).";
+            lh.AutoSize = true;
+            lh.ForeColor = SystemColors.GrayText;
+            lh.Location = new Point(14, y + 2);
+            _pnlSimple.Controls.Add(lh);
+            y += lh.Height + 8;
+
+            _tbSProc = AddField(_pnlSimple, "Программа (часть имени):",
                 seed == null ? "" : Clean(seed.Proc), ref y);
-            _tbTitle = AddField("Заголовок окна содержит:",
+            _tbSTitle = AddField(_pnlSimple, "Слова в окне (заголовок или элемент):",
                 seed == null ? "" : Clean(seed.Title), ref y);
-            _tbClass = AddField("Класс окна содержит:",
-                seed == null ? "" : Clean(seed.Class), ref y);
-
-            // Исключения — то, чего в окне быть НЕ должно; у каждого условия
-            // своё поле, поэтому признак и исключение можно сочетать:
-            // заголовок ~«зарезерв» + в окне НЕТ «дозвон» (с 1.2.3.4)
-            AddSection("Исключения — правило молчит, если найдётся:", ref y);
-            _tbNotProc = AddField("Процесс НЕ содержит:",
-                seed == null ? "" : Clean(seed.NotProc), ref y);
-            _tbNotTitle = AddField("В окне НЕТ текста:",
+            _tbSNot = AddField(_pnlSimple, "Кроме случая, когда в окне есть:",
                 seed == null ? "" : Clean(seed.NotTitle), ref y);
-            _tbNotClass = AddField("Класса НЕТ в окне:",
-                seed == null ? "" : Clean(seed.NotClass), ref y);
+
+            _chkInside = new CheckBox();
+            _chkInside.Text = "Искать и внутри окна (среди элементов формы)";
+            _chkInside.AutoSize = true;
+            _chkInside.Location = new Point(14, y);
+            _chkInside.Checked = seed != null && Str.Lo(seed.Scope) == "any";
+            _chkInside.CheckedChanged += delegate { UpdatePreview(); };
+            _pnlSimple.Controls.Add(_chkInside);
+            y += _chkInside.Height + 10;
+            _simpleH = y;
+
+            // --- панель экспертного режима ---
+            int e = 12;
+            AddSection(_pnlExpert, "Признаки окна (хотя бы один):", ref e);
+            _tbProc = AddField(_pnlExpert, "Процесс содержит:",
+                seed == null ? "" : Clean(seed.Proc), ref e);
+            _tbTitle = AddField(_pnlExpert, "Заголовок окна содержит:",
+                seed == null ? "" : Clean(seed.Title), ref e);
+            _tbClass = AddField(_pnlExpert, "Класс окна содержит:",
+                seed == null ? "" : Clean(seed.Class), ref e);
+            AddSection(_pnlExpert, "Исключения — правило молчит, если найдётся:", ref e);
+            _tbNotProc = AddField(_pnlExpert, "Процесс НЕ содержит:",
+                seed == null ? "" : Clean(seed.NotProc), ref e);
+            _tbNotTitle = AddField(_pnlExpert, "В окне НЕТ текста:",
+                seed == null ? "" : Clean(seed.NotTitle), ref e);
+            _tbNotClass = AddField(_pnlExpert, "Класса НЕТ в окне:",
+                seed == null ? "" : Clean(seed.NotClass), ref e);
 
             Label l4 = new Label();
             l4.Text = "Где искать:";
-            l4.Location = new Point(14, y);
+            l4.Location = new Point(14, e);
             l4.AutoSize = true;
-            Controls.Add(l4);
+            _pnlExpert.Controls.Add(l4);
 
             _cbScope = new ComboBox();
             _cbScope.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -2021,70 +2155,172 @@ config.ini можно править в Блокноте прямо во вре�
             string sc = seed == null ? "top" : Str.Lo(seed.Scope);
             _cbScope.SelectedIndex = sc == "any" ? 1 : (sc == "child" ? 2 : 0);
             _cbScope.SelectedIndexChanged += delegate { UpdatePreview(); };
-            Controls.Add(_cbScope);
-            _cbScope.Location = new Point(14, y + l4.Height + 3);
-            y += l4.Height + _cbScope.Height + 10;
+            _pnlExpert.Controls.Add(_cbScope);
+            _cbScope.Location = new Point(14, e + l4.Height + 3);
+            e += l4.Height + _cbScope.Height + 10;
+            _expertH = e;
 
-            _lblPreview = new Label();
-            _lblPreview.Location = new Point(14, y);
-            _lblPreview.Size = new Size(442, 32);
-            _lblPreview.ForeColor = SystemColors.HotTrack;
-            Controls.Add(_lblPreview);
-            y += 40;
+            // --- общий низ: описание, config.ini, живая проверка, кнопки ---
+            Panel pb = new Panel();
+            pb.Dock = DockStyle.Bottom;
+            pb.Height = 124;
+
+            _lblSentence = new Label();
+            _lblSentence.Location = new Point(14, 8);
+            _lblSentence.Size = new Size(442, 32);
+            _lblSentence.ForeColor = SystemColors.HotTrack;
+            pb.Controls.Add(_lblSentence);
+
+            _lblRaw = new Label();
+            _lblRaw.Location = new Point(14, 42);
+            _lblRaw.Size = new Size(442, 15);
+            _lblRaw.Font = new Font("Consolas", 8f);
+            _lblRaw.ForeColor = SystemColors.GrayText;
+            pb.Controls.Add(_lblRaw);
+
+            _lblMatch = new Label();
+            _lblMatch.Location = new Point(14, 60);
+            _lblMatch.Size = new Size(442, 16);
+            _lblMatch.ForeColor = Color.FromArgb(0, 110, 0);
+            pb.Controls.Add(_lblMatch);
 
             Button ok = new Button();
             ok.Text = "Сохранить правило";
-            ok.Location = new Point(14, y);
+            ok.Location = new Point(14, 84);
             ok.Size = new Size(170, 30);
             ok.Click += delegate { SaveRule(); };
-            Controls.Add(ok);
+            pb.Controls.Add(ok);
 
             Button cancel = new Button();
             cancel.Text = "Отмена";
-            cancel.Location = new Point(196, y);
+            cancel.Location = new Point(192, 84);
             cancel.Size = new Size(100, 30);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
-            Controls.Add(cancel);
+            pb.Controls.Add(cancel);
+
+            _btnShowMatches = new Button();
+            _btnShowMatches.Text = "Показать окна…";
+            _btnShowMatches.Location = new Point(300, 84);
+            _btnShowMatches.Size = new Size(156, 30);
+            _btnShowMatches.Click += delegate { ShowMatches(); };
+            pb.Controls.Add(_btnShowMatches);
+
+            // переключение режимов — в правом верхнем углу
+            _lnkMode = new LinkLabel();
+            _lnkMode.AutoSize = true;
+            _lnkMode.Location = new Point(324, 6);
+            _lnkMode.LinkBehavior = LinkBehavior.HoverUnderline;
+            _lnkMode.Click += delegate { SwitchMode(!_simple); };
+
+            Panel modes = new Panel();
+            modes.Dock = DockStyle.Fill;
+            modes.Padding = new Padding(0, 26, 0, 0);
+            _pnlSimple.Dock = DockStyle.Fill;
+            _pnlExpert.Dock = DockStyle.Fill;
+            _pnlSimple.Visible = _simple;
+            _pnlExpert.Visible = !_simple;
+            modes.Controls.Add(_pnlSimple);
+            modes.Controls.Add(_pnlExpert);
+
+            Controls.Add(_lnkMode);
+            Controls.Add(modes);
+            Controls.Add(pb);
 
             AcceptButton = ok;
             CancelButton = cancel;
 
-            // Высота формы — по фактическому содержимому (зависит от шрифта/DPI)
-            ClientSize = new Size(470, y + 44);
+            _tMatch = new Timer();
+            _tMatch.Interval = 500;
+            _tMatch.Tick += delegate { CheckMatches(); };
+            FormClosed += delegate { _tMatch.Stop(); };
 
+            _tbSProc.TextChanged += delegate { UpdatePreview(); };
+            _tbSTitle.TextChanged += delegate { UpdatePreview(); };
+            _tbSNot.TextChanged += delegate { UpdatePreview(); };
             _tbProc.TextChanged += delegate { UpdatePreview(); };
             _tbTitle.TextChanged += delegate { UpdatePreview(); };
             _tbClass.TextChanged += delegate { UpdatePreview(); };
             _tbNotProc.TextChanged += delegate { UpdatePreview(); };
             _tbNotTitle.TextChanged += delegate { UpdatePreview(); };
             _tbNotClass.TextChanged += delegate { UpdatePreview(); };
+
+            _loading = false;
+            _lnkMode.Text = _simple ? "Экспертный режим…" : "Простой режим…";
+            ClientSize = new Size(470, 26 + (_simple ? _simpleH : _expertH) + 124);
             UpdatePreview();
         }
 
-        // Подпись раздела серым — объединяет поля в группы признаков/исключений
-        private void AddSection(string caption, ref int y)
+        private void SwitchMode(bool simple)
+        {
+            if (simple == _simple) return;
+            if (simple)
+            {
+                _tbSProc.Text = _tbProc.Text;
+                _tbSTitle.Text = _tbTitle.Text;
+                _tbSNot.Text = _tbNotTitle.Text;
+                _chkInside.Checked = Str.Lo(ScopeValue()) == "any";
+            }
+            else
+            {
+                _tbProc.Text = _tbSProc.Text;
+                _tbTitle.Text = _tbSTitle.Text;
+                _tbNotTitle.Text = _tbSNot.Text;
+                _cbScope.SelectedIndex = _chkInside.Checked ? 1 : 0;
+            }
+            _simple = simple;
+            _pnlSimple.Visible = simple;
+            _pnlExpert.Visible = !simple;
+            _lnkMode.Text = simple ? "Экспертный режим…" : "Простой режим…";
+            ClientSize = new Size(470, 26 + (simple ? _simpleH : _expertH) + 124);
+            UpdatePreview();
+        }
+
+        // Выбор окна тем же способом, что и в инспекторе: пласталка под курсором,
+        // выбор — Ctrl+Пробел, отмена — Esc
+        private void PickWindow()
+        {
+            if (_owner != null) _owner.SetCaptureHold(true);
+            WindowInfo res = null;
+            try
+            {
+                CaptureOverlay ov = new CaptureOverlay();
+                ov.Location = new Point(100, 100);
+                ov.ShowDialog();
+                res = ov.Result;
+                ov.Dispose();
+            }
+            catch { }
+            if (_owner != null) _owner.SetCaptureHold(false);
+            try { Activate(); } catch { }
+            if (res == null) return;
+            _tbSProc.Text = Clean(res.ProcessName);
+            _tbSTitle.Text = Clean(Str.Cut(res.Title, 40));
+            _chkInside.Checked = true;
+            UpdatePreview();
+        }
+
+        private static void AddSection(Panel p, string caption, ref int y)
         {
             Label s = new Label();
             s.Text = caption;
             s.AutoSize = true;
             s.ForeColor = SystemColors.GrayText;
             s.Location = new Point(14, y + 2);
-            Controls.Add(s);
+            p.Controls.Add(s);
             y += s.Height + 6;
         }
 
-        // Поле ввода: подпись над полем (не налезает на поле ни при каком DPI)
-        private TextBox AddField(string caption, string value, ref int y)
+        private static TextBox AddField(Panel p, string caption, string value, ref int y)
         {
             Label l = new Label();
             l.Text = caption;
             l.Location = new Point(14, y);
             l.AutoSize = true;
-            Controls.Add(l);
+            p.Controls.Add(l);
 
             TextBox tb = new TextBox();
             tb.Text = value;
-            Controls.Add(tb);
+            p.Controls.Add(tb);
             tb.Location = new Point(14, y + l.Height + 3);
             tb.Width = 442;
 
@@ -2092,12 +2328,14 @@ config.ini можно править в Блокноте прямо во вре�
             return tb;
         }
 
-        // Подсказки-примеры внутри пустых полей (исчезают при вводе)
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            WinApi.SetCue(_tbSProc, "например: oktell");
+            WinApi.SetCue(_tbSTitle, "например: зарезерв");
+            WinApi.SetCue(_tbSNot, "например: идет дозвон");
             WinApi.SetCue(_tbProc, "например: oktell");
-            WinApi.SetCue(_tbTitle, "например: перезвон");
+            WinApi.SetCue(_tbTitle, "например: зарезерв");
             WinApi.SetCue(_tbClass, "необязательно, можно оставить пустым");
             WinApi.SetCue(_tbNotProc, "например: тест");
             WinApi.SetCue(_tbNotTitle, "например: идет дозвон");
@@ -2123,6 +2361,21 @@ config.ini можно править в Блокноте прямо во вре�
 
         private WatchRule Build()
         {
+            if (_simple)
+            {
+                string sproc = Clean(_tbSProc.Text);
+                string stitle = Clean(_tbSTitle.Text);
+                string snot = Clean(_tbSNot.Text);
+                if (sproc.Length == 0 && stitle.Length == 0) return null;
+                StringBuilder sb = new StringBuilder();
+                if (!_wasEnabled) sb.Append("off:true;");
+                if (sproc.Length > 0) sb.Append("proc:").Append(sproc).Append(';');
+                if (stitle.Length > 0) sb.Append("title:").Append(stitle).Append(';');
+                if (snot.Length > 0) sb.Append("title!:").Append(snot).Append(';');
+                sb.Append("scope:").Append(_chkInside.Checked ? "any" : "top");
+                return WatchRule.Parse(sb.ToString());
+            }
+
             string proc = Clean(_tbProc.Text);
             string title = Clean(_tbTitle.Text);
             string cls = Clean(_tbClass.Text);
@@ -2132,24 +2385,94 @@ config.ini можно править в Блокноте прямо во вре�
             // хотя бы один ОБЫЧНЫЙ признак обязателен: правило только из
             // исключений ловило бы вообще все окна
             if (proc.Length == 0 && title.Length == 0 && cls.Length == 0) return null;
+            StringBuilder eb = new StringBuilder();
+            if (!_wasEnabled) eb.Append("off:true;");
+            if (proc.Length > 0) eb.Append("proc:").Append(proc).Append(';');
+            if (title.Length > 0) eb.Append("title:").Append(title).Append(';');
+            if (cls.Length > 0) eb.Append("class:").Append(cls).Append(';');
+            if (notProc.Length > 0) eb.Append("proc!:").Append(notProc).Append(';');
+            if (notTitle.Length > 0) eb.Append("title!:").Append(notTitle).Append(';');
+            if (notClass.Length > 0) eb.Append("class!:").Append(notClass).Append(';');
+            eb.Append("scope:").Append(ScopeValue());
+            return WatchRule.Parse(eb.ToString());
+        }
+
+        // Описание правила одной фразой — вместо строки config.ini
+        private static string Sentence(WatchRule r)
+        {
             StringBuilder sb = new StringBuilder();
-            if (!_wasEnabled) sb.Append("off:true;");
-            if (proc.Length > 0) sb.Append("proc:").Append(proc).Append(';');
-            if (title.Length > 0) sb.Append("title:").Append(title).Append(';');
-            if (cls.Length > 0) sb.Append("class:").Append(cls).Append(';');
-            if (notProc.Length > 0) sb.Append("proc!:").Append(notProc).Append(';');
-            if (notTitle.Length > 0) sb.Append("title!:").Append(notTitle).Append(';');
-            if (notClass.Length > 0) sb.Append("class!:").Append(notClass).Append(';');
-            sb.Append("scope:").Append(ScopeValue());
-            return WatchRule.Parse(sb.ToString());
+            sb.Append("Буду будить, когда появится ");
+            if (!Str.IsEmpty(r.Proc)) sb.Append("окно программы «").Append(r.Proc.Trim()).Append("»");
+            else sb.Append("окно");
+            if (!Str.IsEmpty(r.Title)) sb.Append(" со словом «").Append(r.Title.Trim()).Append("»");
+            if (!Str.IsEmpty(r.Class)) sb.Append(" (класс «").Append(r.Class.Trim()).Append("»)");
+            if (!Str.IsEmpty(r.NotTitle)) sb.Append(", кроме случаев, когда в окне есть «").Append(r.NotTitle.Trim()).Append("»");
+            if (!Str.IsEmpty(r.NotProc)) sb.Append(", кроме программы «").Append(r.NotProc.Trim()).Append("»");
+            if (!Str.IsEmpty(r.NotClass)) sb.Append(", кроме класса «").Append(r.NotClass.Trim()).Append("»");
+            string sc = Str.Lo(r.Scope);
+            if (sc == "child") sb.Append(" (только элементы внутри окна)");
+            else if (sc == "any") sb.Append(" (заголовок или элементы внутри)");
+            return sb.ToString();
         }
 
         private void UpdatePreview()
         {
+            if (_loading) return;
             WatchRule r = Build();
-            _lblPreview.Text = r == null
-                ? "Укажите хотя бы один признак окна"
-                : "В config.ini:  " + r.ToRaw();
+            _lblSentence.Text = r == null
+                ? "Укажите хотя бы один признак: программу или слова в окне"
+                : Sentence(r);
+            _lblRaw.Text = r == null ? "" : "config.ini:  " + r.ToRaw();
+            _tMatch.Stop();
+            _tMatch.Start();
+        }
+
+        // Живая проверка (с задержкой после ввода): сколько окон на экране
+        // прямо сейчас подходят под правило
+        private void CheckMatches()
+        {
+            _tMatch.Stop();
+            try
+            {
+                WatchRule r = Build();
+                if (r == null) { _lblMatch.Text = ""; return; }
+                int n = Collector.CountMatches(r, 0, null, 500);
+                _lblMatch.Text = n == 0
+                    ? "Сейчас на экране подходящих окон: 0"
+                    : "Сейчас на экране этому правилу соответствуют окон: " + n;
+            }
+            catch { _lblMatch.Text = ""; }
+        }
+
+        private void ShowMatches()
+        {
+            try
+            {
+                WatchRule r = Build();
+                if (r == null)
+                {
+                    MessageBox.Show("Укажите хотя бы один признак: программу или слова в окне.",
+                        "Oktell Watch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                List<WindowInfo> ex = new List<WindowInfo>();
+                int n = Collector.CountMatches(r, 15, ex, 500);
+                StringBuilder sb = new StringBuilder();
+                if (n == 0) sb.Append("Сейчас на экране нет окон, подходящих под правило.");
+                else
+                {
+                    sb.Append("Подходящих окон: ").Append(n).Append(".\n");
+                    for (int i = 0; i < ex.Count; i++)
+                    {
+                        sb.Append('\n').Append(ex[i].ProcessName).Append("  |  ")
+                          .Append(Str.TrimTo(ex[i].Title, 60));
+                        if (ex[i].IsChild) sb.Append("  [внутр. элемент]");
+                    }
+                }
+                MessageBox.Show(this, sb.ToString(), "Oktell Watch — проверка правила",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch { }
         }
 
         private void SaveRule()
@@ -2157,8 +2480,8 @@ config.ini можно править в Блокноте прямо во вре�
             WatchRule r = Build();
             if (r == null)
             {
-                MessageBox.Show("Укажите хотя бы один признак: процесс, заголовок или класс окна.\n" +
-                        "Исключения («НЕТ текста/класса») только сужают правило — сами по себе признаком не являются.",
+                MessageBox.Show("Укажите хотя бы один признак: программу или слова в окне.\n" +
+                        "Исключения («кроме…») только сужают правило — сами по себе признаком не являются.",
                     "Oktell Watch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -2168,9 +2491,9 @@ config.ini можно править в Блокноте прямо во вре�
         }
 
         // Открыть редактор; вернуть готовое правило (null = отмена)
-        public static WatchRule Edit(IWin32Window owner, WatchRule seed, string caption, Icon icon)
+        public static WatchRule Edit(IWin32Window owner, WatchContext ctx, WatchRule seed, string caption, Icon icon)
         {
-            using (RuleEditForm f = new RuleEditForm(seed, caption))
+            using (RuleEditForm f = new RuleEditForm(ctx, seed, caption))
             {
                 f.Icon = icon;
                 if (f.ShowDialog(owner) != DialogResult.OK) return null;
@@ -2218,9 +2541,9 @@ config.ini можно править в Блокноте прямо во вре�
             _lvRules.HideSelection = false;
             _lvRules.CheckBoxes = true;
             _lvRules.Columns.Add("№", 36);
-            _lvRules.Columns.Add("Что ищем", 330);
-            _lvRules.Columns.Add("Правило (config.ini)", 240);
-            _lvRules.Columns.Add("Окон сейчас", 84);
+            _lvRules.Columns.Add("Что ищем", 300);
+            _lvRules.Columns.Add("Окон на экране", 90);
+            _lvRules.Columns.Add("Правило (config.ini)", 250);
             _lvRules.ItemChecked += RuleChecked;
             _lvRules.DoubleClick += delegate { EditSelected(); };
             _lvRules.KeyDown += ListKeyDown;
@@ -2250,15 +2573,22 @@ config.ini можно править в Блокноте прямо во вре�
             btnDel.Click += delegate { DeleteSelected(); };
             pb.Controls.Add(btnDel);
 
+            Button btnDup = new Button();
+            btnDup.Text = "Дублировать";
+            btnDup.Location = new Point(364, 8);
+            btnDup.Size = new Size(110, 28);
+            btnDup.Click += delegate { DuplicateSelected(); };
+            pb.Controls.Add(btnDup);
+
             Button btnReload = new Button();
-            btnReload.Text = "Перечитать config.ini";
-            btnReload.Location = new Point(364, 8);
-            btnReload.Size = new Size(170, 28);
+            btnReload.Text = "Обновить";
+            btnReload.Location = new Point(482, 8);
+            btnReload.Size = new Size(110, 28);
             btnReload.Click += delegate { Populate(); };
             pb.Controls.Add(btnReload);
 
             Label hint = new Label();
-            hint.Text = "Галочка — правило активно. F2 — изменить, Delete — удалить.";
+            hint.Text = "Галочка — правило активно. Двойной клик или F2 — изменить, Delete — удалить.";
             hint.AutoSize = true;
             hint.ForeColor = SystemColors.GrayText;
             hint.Location = new Point(10, 40);
@@ -2330,12 +2660,21 @@ config.ini можно править в Блокноте прямо во вре�
                     WatchRule r = _rules[i];
                     ListViewItem it = new ListViewItem((i + 1).ToString());
                     it.SubItems.Add((r.Enabled ? "" : "(ВЫКЛ) ") + r.DescribeFriendly());
-                    it.SubItems.Add(r.ToRaw());
                     it.SubItems.Add("—");
+                    it.SubItems.Add(r.ToRaw());
                     it.Checked = r.Enabled;
                     it.ForeColor = r.Enabled ? SystemColors.WindowText : SystemColors.GrayText;
                     it.Tag = r;
                     _lvRules.Items.Add(it);
+                }
+                if (_rules.Count == 0)
+                {
+                    ListViewItem empty = new ListViewItem("");
+                    empty.SubItems.Add("Правил ещё нет — нажмите «Добавить» и укажите окно, при появлении которого звонить.");
+                    empty.SubItems.Add("");
+                    empty.SubItems.Add("");
+                    empty.ForeColor = SystemColors.GrayText;
+                    _lvRules.Items.Add(empty);
                 }
                 _lvRules.EndUpdate();
                 _loading = false;
@@ -2352,13 +2691,13 @@ config.ini можно править в Блокноте прямо во вре�
             r.Enabled = e.Item.Checked;
             e.Item.ForeColor = r.Enabled ? SystemColors.WindowText : SystemColors.GrayText;
             e.Item.SubItems[1].Text = (r.Enabled ? "" : "(ВЫКЛ) ") + r.DescribeFriendly();
-            e.Item.SubItems[2].Text = r.ToRaw();
+            e.Item.SubItems[3].Text = r.ToRaw();
             _owner.SaveRules(_rules);
         }
 
         private void AddNew()
         {
-            WatchRule res = RuleEditForm.Edit(this, null, "Новое правило наблюдения", _owner.AppIcon);
+            WatchRule res = RuleEditForm.Edit(this, _owner, null, "Новое правило наблюдения", _owner.AppIcon);
             if (res == null) return;
             _rules.Add(res);
             if (_owner.SaveRules(_rules))
@@ -2372,12 +2711,31 @@ config.ini можно править в Блокноте прямо во вре�
             }
         }
 
+        private void DuplicateSelected()
+        {
+            if (_lvRules.SelectedItems.Count == 0) return;
+            int idx = _lvRules.SelectedIndices[0];
+            if (idx < 0 || idx >= _rules.Count) return;
+            WatchRule copy = WatchRule.Parse(_rules[idx].ToRaw());
+            if (copy == null) return;
+            _rules.Insert(idx + 1, copy);
+            if (_owner.SaveRules(_rules))
+            {
+                Populate();
+                SelectRule(idx + 1);
+            }
+            else
+            {
+                _rules.RemoveAt(idx + 1);
+            }
+        }
+
         private void EditSelected()
         {
             if (_lvRules.SelectedItems.Count == 0) return;
             int idx = _lvRules.SelectedIndices[0];
             if (idx < 0 || idx >= _rules.Count) return;
-            WatchRule res = RuleEditForm.Edit(this, _rules[idx],
+            WatchRule res = RuleEditForm.Edit(this, _owner, _rules[idx],
                 "Правило №" + (idx + 1) + " — изменение", _owner.AppIcon);
             if (res == null) return;
             _rules[idx] = res;
@@ -2418,7 +2776,7 @@ config.ini можно править в Блокноте прямо во вре�
             {
                 int[] counts = _owner.MatchCounts;
                 for (int i = 0; i < _lvRules.Items.Count; i++)
-                    _lvRules.Items[i].SubItems[3].Text =
+                    _lvRules.Items[i].SubItems[2].Text =
                         (counts != null && i < counts.Length) ? counts[i].ToString() : "—";
                 RefreshLive();
             }
@@ -2797,6 +3155,21 @@ config.ini можно править в Блокноте прямо во вре�
             Log.Folder = _settings.LogFolderAbsolute;
         }
 
+        // Единая точка применения настроек после перечитывания config.ini:
+        // лог, хук, политика скана, галочка меню. Раньше CheckIniChanged и
+        // SaveRules применяли всё, а AddRule (добавление из инспектора) — нет:
+        // PID-фильтр хука оставался прежним, и правило на новый процесс не
+        // ловилось хук-путём (только 15-секундным опросом) до следующего
+        // изменения config.ini.
+        private void ApplySettings()
+        {
+            ApplyLogSettings();
+            if (_settings.UseHooks && _hook == IntPtr.Zero) InstallHook();
+            if (!_settings.UseHooks && _hook != IntPtr.Zero) UninstallHook();
+            ApplyScanPolicy();
+            _miFront.Checked = _settings.BringToFront;
+        }
+
         // ------------------------------------------------------------- меню
         private ContextMenuStrip BuildMenu()
         {
@@ -3118,11 +3491,7 @@ config.ini можно править в Блокноте прямо во вре�
 
             _settings.Ini.Reload();
             _settings.ReadAll();
-            ApplyLogSettings();
-            if (_settings.UseHooks && _hook == IntPtr.Zero) InstallHook();
-            if (!_settings.UseHooks && _hook != IntPtr.Zero) UninstallHook();
-            ApplyScanPolicy();
-            _miFront.Checked = _settings.BringToFront;
+            ApplySettings();
             RefreshStamp();
             Log.Write("CONFIG", "config.ini изменён и перечитан; правил: " + _settings.Rules.Count);
         }
@@ -3205,7 +3574,7 @@ config.ini можно править в Блокноте прямо во вре�
                 List<KeyValuePair<string, string>> items = _settings.Ini.SectionItems("watch");
                 List<string> oldKeys = new List<string>();
                 for (int i = 0; i < items.Count; i++)
-                    if (items[i].Key.ToLowerInvariant().StartsWith("rule")) oldKeys.Add(items[i].Key);
+                    if (Str.IsRuleKey(items[i].Key)) oldKeys.Add(items[i].Key);
                 // Р5 (с 1.2.3.8): одна запись файла на всю серию изменений —
                 // раньше каждый DeleteKey/SetValue переписывал config.ini,
                 // и между записями файл существовал без правил
@@ -3242,10 +3611,7 @@ config.ini можно править в Блокноте прямо во вре�
                 finally { _settings.Ini.EndUpdate(); }
                 _settings.Ini.Reload();
                 _settings.ReadAll();
-                ApplyLogSettings();
-                if (_settings.UseHooks && _hook == IntPtr.Zero) InstallHook();
-                if (!_settings.UseHooks && _hook != IntPtr.Zero) UninstallHook();
-                ApplyScanPolicy();
+                ApplySettings();
                 RefreshStamp();
                 Log.Write("CONFIG", "правила сохранены через диспетчер; всего: " + n +
                     (savedBad > 0
@@ -3277,6 +3643,7 @@ config.ini можно править в Блокноте прямо во вре�
                 _settings.Ini.SetValue("watch", key, r.Raw);
                 _settings.Ini.Reload();
                 _settings.ReadAll();
+                ApplySettings();
                 RefreshStamp();
                 Log.Write("CONFIG", "добавлено правило: " + key + "=" + r.Raw);
                 MessageBox.Show("Правило добавлено:\n\n" + key + "=" + r.Raw +
@@ -3298,7 +3665,7 @@ config.ini можно править в Блокноте прямо во вре�
             for (int i = 0; i < items.Count; i++)
             {
                 string k = items[i].Key.ToLowerInvariant();
-                if (!k.StartsWith("rule")) continue;
+                if (!Str.IsRuleKey(k)) continue;
                 int v;
                 if (int.TryParse(k.Substring(4), out v) && v > max) max = v;
             }
